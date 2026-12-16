@@ -29,13 +29,17 @@ from wirellm.router import (
 from wirellm.storage import Storage, sanitize_backend
 from wirellm.translators import (
     AnthropicStreamTranslator,
+    ResponsesStreamTranslator,
     anthropic_error_response,
     anthropic_to_openai_request,
+    chat_to_responses_response,
     gemini_error_response,
     gemini_to_openai_request,
     openai_sse_line_to_gemini_chunk,
     openai_to_anthropic_response,
     openai_to_gemini_response,
+    responses_error_response,
+    responses_to_chat_request,
 )
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -104,6 +108,19 @@ def _extract_readable_output(protocol: str, payload: dict[str, Any]) -> tuple[st
                     fc = p["functionCall"]
                     tools.append({"name": fc.get("name", ""), "args": fc.get("args", {})})
         return "\n".join(texts), tools
+
+    if protocol == "responses":
+        texts = []
+        for item in payload.get("output") or []:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "message":
+                for c in item.get("content") or []:
+                    if isinstance(c, dict) and c.get("text"):
+                        texts.append(str(c["text"]))
+            elif item.get("type") == "function_call":
+                tools.append({"name": item.get("name", ""), "arguments": item.get("arguments", "")})
+        return "\n".join(texts) or str(payload.get("output_text") or ""), tools
 
     return "", tools
 
@@ -380,6 +397,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         proto = log["protocol"]
         if proto == "anthropic":
             url = f"{origin}/v1/messages"
+        elif proto == "responses":
+            url = f"{origin}/v1/responses"
         elif proto == "gemini":
             url = f"{origin}/v1beta/models/{log['requested_model']}:generateContent"
         else:
@@ -412,6 +431,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         proto = orig["protocol"]
         if proto == "anthropic":
             oai_body = anthropic_to_openai_request({**orig_req, "model": body.target_model, "stream": False})
+        elif proto == "responses":
+            oai_body = responses_to_chat_request({**orig_req, "model": body.target_model, "stream": False})
         elif proto == "gemini":
             oai_body = gemini_to_openai_request(body.target_model, orig_req, stream=False)
         else:
@@ -473,6 +494,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             pt = converted["usage"]["input_tokens"]
             ct = converted["usage"]["output_tokens"]
             has_tools = any(b.get("type") == "tool_use" for b in converted.get("content", []))
+        elif proto == "responses":
+            converted = chat_to_responses_response(data, body.target_model)
+            pt = converted["usage"]["input_tokens"]
+            ct = converted["usage"]["output_tokens"]
+            has_tools = any(
+                item.get("type") == "function_call" for item in converted.get("output", [])
+            )
         elif proto == "gemini":
             converted = openai_to_gemini_response(data)
             pt = converted["usageMetadata"]["promptTokenCount"]
@@ -701,6 +729,129 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             error_message=err_msg,
         )
         return JSONResponse(status_code=resp.status_code, content=data)
+
+    @app.post("/v1/responses")
+    async def v1_responses(request: Request) -> Any:
+        """OpenAI Responses API (/v1/responses) 同步与流式路由（适配 Codex CLI 等新客户端）。"""
+        check_auth(request)
+        body = await request.json()
+        req_model = str(body.get("model", ""))
+        oai_body = responses_to_chat_request(body)
+        target = resolve_target(storage, discovery_cache, req_model)
+        t0 = time.perf_counter()
+
+        if oai_body.get("stream"):
+            translator = ResponsesStreamTranslator(
+                model=req_model or target.primary_model,
+                resp_id=f"resp_{uuid.uuid4().hex[:20]}",
+            )
+
+            async def resp_stream() -> AsyncIterator[bytes]:
+                ttft_ms = 0.0
+                status_code = 200
+                err_msg = ""
+                used_be = target.primary_backend
+                used_mod = target.primary_model
+                fb_used = False
+                try:
+                    async with stream_with_fallback(
+                        get_client(), target, oai_body, timeout=cfg.request_timeout
+                    ) as (be, mod, up, is_fb):
+                        used_be, used_mod, fb_used = be, mod, is_fb
+                        status_code = up.status_code
+                        if status_code >= 400:
+                            raw_err = (await up.aread()).decode("utf-8", errors="replace")
+                            err_msg = raw_err[:1000]
+                            err_ev = responses_error_response(status_code, err_msg)
+                            yield f"event: error\ndata: {json.dumps(err_ev, ensure_ascii=False)}\n\n".encode()
+                            return
+                        async for line in up.aiter_lines():
+                            if not line:
+                                continue
+                            events = translator.feed_line(line)
+                            if events and ttft_ms == 0.0:
+                                ttft_ms = (time.perf_counter() - t0) * 1000
+                            for ev in events:
+                                yield ev.encode("utf-8")
+                        for ev in translator.finalize():
+                            yield ev.encode("utf-8")
+                except HTTPException as exc:
+                    status_code = exc.status_code
+                    err_msg = str(exc.detail)
+                    err_ev = responses_error_response(status_code, err_msg)
+                    yield f"event: error\ndata: {json.dumps(err_ev, ensure_ascii=False)}\n\n".encode()
+                except Exception as exc:
+                    status_code = 502
+                    err_msg = f"{type(exc).__name__}: {exc}"
+                    err_ev = responses_error_response(status_code, err_msg)
+                    yield f"event: error\ndata: {json.dumps(err_ev, ensure_ascii=False)}\n\n".encode()
+                finally:
+                    storage.log_request(
+                        protocol="responses",
+                        requested_model=req_model,
+                        resolved_backend=used_be["name"],
+                        resolved_model=used_mod,
+                        status_code=status_code,
+                        stream=True,
+                        has_tool_calls=translator.has_tool_calls,
+                        fallback_used=fb_used,
+                        ttft_ms=ttft_ms,
+                        latency_ms=(time.perf_counter() - t0) * 1000,
+                        prompt_tokens=translator.prompt_tokens,
+                        completion_tokens=translator.estimated_output_tokens(),
+                        request_payload=body,
+                        response_payload=translator.summary_payload()
+                        if not err_msg
+                        else {"error": err_msg},
+                        error_message=err_msg,
+                    )
+
+            return StreamingResponse(resp_stream(), media_type="text/event-stream")
+
+        used_be, used_mod, resp, fb_used = await post_with_fallback(
+            get_client(), target, oai_body, timeout=cfg.request_timeout
+        )
+        data, parse_err = safe_parse_json(resp)
+        latency_ms = (time.perf_counter() - t0) * 1000
+
+        if data is None or resp.status_code >= 400:
+            err_msg = parse_err or json.dumps(data or {}, ensure_ascii=False)[:1000]
+            err_body = responses_error_response(resp.status_code, err_msg)
+            storage.log_request(
+                protocol="responses",
+                requested_model=req_model,
+                resolved_backend=used_be["name"],
+                resolved_model=used_mod,
+                status_code=resp.status_code,
+                stream=False,
+                fallback_used=fb_used,
+                latency_ms=latency_ms,
+                request_payload=body,
+                response_payload=err_body,
+                error_message=err_msg,
+            )
+            return JSONResponse(status_code=resp.status_code, content=err_body)
+
+        converted = chat_to_responses_response(data, req_model)
+        has_tools = any(
+            item.get("type") == "function_call" for item in converted.get("output", [])
+        )
+        storage.log_request(
+            protocol="responses",
+            requested_model=req_model,
+            resolved_backend=used_be["name"],
+            resolved_model=used_mod,
+            status_code=resp.status_code,
+            stream=False,
+            has_tool_calls=has_tools,
+            fallback_used=fb_used,
+            latency_ms=latency_ms,
+            prompt_tokens=converted["usage"]["input_tokens"],
+            completion_tokens=converted["usage"]["output_tokens"],
+            request_payload=body,
+            response_payload=converted,
+        )
+        return JSONResponse(status_code=resp.status_code, content=converted)
 
     @app.post("/v1/messages")
     async def v1_anthropic(request: Request) -> Any:

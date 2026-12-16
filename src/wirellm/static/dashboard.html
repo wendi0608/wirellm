@@ -122,6 +122,7 @@ pre,.out{background:var(--bg);border:1px solid var(--bd);border-radius:8px;paddi
       </div>
       <div class="snippet-tabs">
         <button class="btn btn-sm btn-g sn-tab" data-sn="claude">Claude Code</button>
+        <button class="btn btn-sm btn-g sn-tab" data-sn="codex">Codex CLI</button>
         <button class="btn btn-sm btn-g sn-tab" data-sn="cursor">Cursor / Cline</button>
         <button class="btn btn-sm btn-g sn-tab" data-sn="openai">OpenAI SDK</button>
         <button class="btn btn-sm btn-g sn-tab" data-sn="gemini">Gemini CLI / SDK</button>
@@ -171,7 +172,8 @@ pre,.out{background:var(--bg);border:1px solid var(--bd);border-radius:8px;paddi
         <input id="fSearch" placeholder="搜索模型、Prompt 或响应关键词...">
         <select id="fProto">
           <option value="">全部协议</option>
-          <option value="openai">OpenAI</option>
+          <option value="openai">OpenAI Chat</option>
+          <option value="responses">OpenAI Responses</option>
           <option value="anthropic">Anthropic</option>
           <option value="gemini">Gemini</option>
         </select>
@@ -244,7 +246,8 @@ pre,.out{background:var(--bg);border:1px solid var(--bd);border-radius:8px;paddi
     <div class="card">
       <div class="row">
         <select id="pp">
-          <option value="openai">OpenAI (/v1/chat/completions)</option>
+          <option value="openai">OpenAI Chat (/v1/chat/completions)</option>
+          <option value="responses">OpenAI Responses (/v1/responses)</option>
           <option value="anthropic">Anthropic (/v1/messages)</option>
           <option value="gemini">Gemini (:generateContent / :streamGenerateContent)</option>
         </select>
@@ -328,6 +331,7 @@ async function apiFetch(url, opts = {}){
 
 const SNIPPETS = {
   claude: () => `# Claude Code 接入本地模型（同时自动抓包）\nexport ANTHROPIC_BASE_URL=${O}\nexport ANTHROPIC_AUTH_TOKEN=wirellm\nclaude`,
+  codex: () => `# OpenAI Codex CLI / Responses API 接入本地模型\nexport OPENAI_BASE_URL=${O}/v1\nexport OPENAI_API_KEY=wirellm\ncurl -X POST "${O}/v1/responses" -H "Content-Type: application/json" \\\n  -d '{"model":"ollama/qwen2.5-coder:14b","input":"Explain Python GIL"}'`,
   cursor: () => `# Cursor / Cline / Continue 设置 OpenAI Base URL：\nBase URL : ${O}/v1\nAPI Key  : wirellm`,
   openai: () => `from openai import OpenAI\nclient = OpenAI(base_url="${O}/v1", api_key="wirellm")\nresp = client.chat.completions.create(model="ollama/qwen2.5:7b", messages=[{"role":"user","content":"Hello"}])`,
   gemini: () => `# Gemini CLI / REST 接口\nexport GOOGLE_GEMINI_BASE_URL=${O}\ncurl -X POST "${O}/v1beta/models/ollama/qwen2.5:7b:generateContent" \\\n  -H "Content-Type: application/json" \\\n  -d '{"contents":[{"role":"user","parts":[{"text":"Hello"}]}]}'`
@@ -445,7 +449,25 @@ function renderParsedRequest(proto, raw){
     if(proto === 'anthropic' && obj.system){
       blocks.push(`<div class="msg-block"><div class="msg-role">SYSTEM</div><div class="msg-text">${esc(typeof obj.system === 'string' ? obj.system : JSON.stringify(obj.system))}</div></div>`);
     }
-    if(proto === 'gemini'){
+    if(proto === 'responses'){
+      if(obj.instructions){
+        blocks.push(`<div class="msg-block"><div class="msg-role">INSTRUCTIONS</div><div class="msg-text">${esc(obj.instructions)}</div></div>`);
+      }
+      if(typeof obj.input === 'string'){
+        blocks.push(`<div class="msg-block"><div class="msg-role">USER</div><div class="msg-text">${esc(obj.input)}</div></div>`);
+      }else if(Array.isArray(obj.input)){
+        obj.input.forEach(item => {
+          if(item.type === 'function_call'){
+            blocks.push(`<div class="tool-card"><b>FUNCTION_CALL: ${esc(item.name)}</b>\n${esc(item.arguments)}</div>`);
+          }else if(item.type === 'function_call_output'){
+            blocks.push(`<div class="msg-block"><div class="msg-role">TOOL_OUTPUT (${esc(item.call_id)})</div><div class="msg-text">${esc(item.output)}</div></div>`);
+          }else{
+            const content = typeof item.content === 'string' ? item.content : JSON.stringify(item.content, null, 2);
+            blocks.push(`<div class="msg-block"><div class="msg-role">${esc(item.role || 'user')}</div><div class="msg-text">${esc(content)}</div></div>`);
+          }
+        });
+      }
+    }else if(proto === 'gemini'){
       (obj.contents || []).forEach(c => {
         const txt = (c.parts || []).map(p => p.text || JSON.stringify(p)).join('\n');
         blocks.push(`<div class="msg-block"><div class="msg-role">${esc(c.role || 'user')}</div><div class="msg-text">${esc(txt)}</div></div>`);
@@ -472,7 +494,19 @@ function renderParsedResponse(proto, raw){
     if(obj.error){
       return `<div class="msg-block" style="border-color:var(--err)"><div class="msg-role" style="color:var(--err)">ERROR</div><div class="msg-text">${esc(typeof obj.error === 'string' ? obj.error : JSON.stringify(obj.error, null, 2))}</div></div>`;
     }
-    if(proto === 'anthropic'){
+    if(proto === 'responses'){
+      (obj.output || []).forEach(item => {
+        if(item.type === 'reasoning'){
+          const txt = (item.summary || []).map(s => s.text || '').join('\n');
+          if(txt) blocks.push(`<div class="msg-block"><div class="msg-role" style="color:var(--warn)">REASONING</div><div class="msg-text">${esc(txt)}</div></div>`);
+        }else if(item.type === 'message'){
+          const txt = (item.content || []).map(c => c.text || '').join('\n');
+          if(txt) blocks.push(`<div class="msg-block"><div class="msg-role">ASSISTANT</div><div class="msg-text">${esc(txt)}</div></div>`);
+        }else if(item.type === 'function_call'){
+          blocks.push(`<div class="tool-card"><b>FUNCTION_CALL: ${esc(item.name)}</b>\n${esc(item.arguments)}</div>`);
+        }
+      });
+    }else if(proto === 'anthropic'){
       (obj.content || []).forEach(b => {
         if(b.type === 'thinking') blocks.push(`<div class="msg-block"><div class="msg-role" style="color:var(--warn)">THINKING</div><div class="msg-text">${esc(b.thinking)}</div></div>`);
         else if(b.type === 'text') blocks.push(`<div class="msg-block"><div class="msg-role">ASSISTANT</div><div class="msg-text">${esc(b.text)}</div></div>`);
@@ -565,7 +599,10 @@ async function runPlayground(){
   let ttft = null;
   let url = '/v1/chat/completions';
   let body = { model: m, messages: [{ role: 'user', content: q }], stream: st };
-  if(p === 'anthropic'){
+  if(p === 'responses'){
+    url = '/v1/responses';
+    body = { model: m, input: q, stream: st };
+  }else if(p === 'anthropic'){
     url = '/v1/messages';
     body = { model: m, max_tokens: 1024, messages: [{ role: 'user', content: q }], stream: st };
   }else if(p === 'gemini'){
@@ -601,6 +638,7 @@ async function runPlayground(){
             const j = JSON.parse(raw);
             let piece = '';
             if(p === 'openai') piece = j.choices?.[0]?.delta?.content || '';
+            else if(p === 'responses') piece = j.type === 'response.output_text.delta' ? (j.delta || '') : '';
             else if(p === 'anthropic') piece = j.delta?.text || j.delta?.thinking || '';
             else piece = j.candidates?.[0]?.content?.parts?.[0]?.text || '';
             if(piece){
@@ -613,6 +651,7 @@ async function runPlayground(){
     }else{
       const j = await r.json();
       if(p === 'openai') pout.textContent = j.choices?.[0]?.message?.content || JSON.stringify(j, null, 2);
+      else if(p === 'responses') pout.textContent = j.output_text || JSON.stringify(j.output || j, null, 2);
       else if(p === 'anthropic') pout.textContent = (j.content || []).map(b => b.text || b.thinking || JSON.stringify(b)).join('\n');
       else pout.textContent = j.candidates?.[0]?.content?.parts?.map(x => x.text || JSON.stringify(x)).join('\n') || JSON.stringify(j, null, 2);
     }

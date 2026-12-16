@@ -5,10 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-16
 
 ### Added
-- Discover SGLang, TabbyAPI, and LocalAI through their OpenAI-compatible model lists (#4).
+- Full OpenAI Responses API (`/v1/responses`) sync & SSE streaming support with tool calling (`function_call` / `function_call_output`), reasoning output items, fallback routing, Traffic Inspector parsing, cURL export, and 1-click Replay (#3).
+- Codex CLI quick-setup snippet in the DevTools dashboard.
+- Discover SGLang (`30000`), TabbyAPI (`5000`), and LocalAI (`8080`) through their OpenAI-compatible model lists (#4).
 
 ## [0.1.1] - 2026-12-15
 

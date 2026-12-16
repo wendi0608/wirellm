@@ -119,7 +119,7 @@ def _cmd_serve(cfg: Settings, open_browser: bool) -> int:
     url = f"http://{display_host}:{cfg.port}"
     print(f"\n  WireLLM v{__version__} — Local AI Gateway & DevTools")
     print(f"  Dashboard : {url}")
-    print(f"  OpenAI    : {url}/v1")
+    print(f"  OpenAI    : {url}/v1 (Chat Completions & /v1/responses)")
     print(f"  Anthropic : {url}/v1/messages")
     print(f"  Gemini    : {url}/v1beta/models/<model>:generateContent")
     if cfg.api_key:
